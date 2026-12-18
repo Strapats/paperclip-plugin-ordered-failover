@@ -1,7 +1,7 @@
 {
   "name": "paperclip-plugin-ordered-failover",
-  "version": "0.1.0",
-  "description": "Paperclip AI connection pool router: ordered failover by remaining usage allowance.",
+  "version": "0.2.4",
+  "description": "Paperclip AI connection pool router: ordered failover by remaining usage allowance, configurable from plugin settings.",
   "type": "module",
   "private": true,
   "scripts": {
