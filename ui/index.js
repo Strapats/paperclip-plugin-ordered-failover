@@ -482,6 +482,311 @@ function RouterPolicyPanel({ companyId }) {
   );
 }
 
+function RouterSetupWizard({ companyId, pools, connections, onSaved, onSwitchAdvanced }) {
+  const existingPool = pools[0] || null;
+  const { data: policyData } = usePluginData("routerPolicy", { companyId: companyId || null });
+  const savePolicy = usePluginAction("saveRouterPolicy");
+  const [step, setStep] = useState(0);
+  const [pool, setPool] = useState(() => existingPool ? clonePool(existingPool) : {
+    name: "My AI failover pool",
+    enabled: true,
+    mode: "usage_aware",
+    thresholdPercent: 85,
+    members: [],
+  });
+  const [policyForm, setPolicyForm] = useState(null);
+  const [status, setStatus] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [done, setDone] = useState(false);
+  const [stepError, setStepError] = useState(null);
+  const [dragIndex, setDragIndex] = useState(null);
+  const [dragOverIndex, setDragOverIndex] = useState(null);
+  const [pickKey, setPickKey] = useState(connections[0] ? connectionKey(connections[0]) : "");
+
+  useEffect(() => {
+    if (policyData?.policy && !policyForm) setPolicyForm({ ...policyData.policy });
+  }, [policyData?.policy]);
+
+  const policy = policyForm || policyData?.policy || { fallbackWaitSeconds: 900, skipUnavailableSubscriptions: true };
+  const STEPS = [
+    { title: "Pool basics", hint: "Name the pool and choose how it should behave." },
+    { title: "Pick accounts", hint: "Choose which accounts to try, in priority order." },
+    { title: "Skip & retry rules", hint: "Decide when to skip an account and how long to wait before retrying." },
+    { title: "Review & save", hint: "Check the summary and save your setup." },
+  ];
+
+  function updatePool(patch) {
+    setStepError(null);
+    setPool((prev) => ({ ...prev, ...patch }));
+  }
+
+  function addMember() {
+    const connection = connections.find((item) => connectionKey(item) === pickKey) || connections[0];
+    if (!connection) {
+      setStepError("No account is available. Add one in Paperclip Settings → Connections first.");
+      return;
+    }
+    setStepError(null);
+    const member = {
+      id: crypto.randomUUID(),
+      binding: bindingForConnection(connection),
+      profile: defaultProfileForConnection(connection),
+    };
+    setPool((prev) => ({ ...prev, members: [...prev.members, member] }));
+  }
+
+  function updateMember(index, patch) {
+    setPool((prev) => ({
+      ...prev,
+      members: prev.members.map((member, i) => (i === index ? { ...member, ...patch } : member)),
+    }));
+  }
+
+  function removeMember(index) {
+    setPool((prev) => ({ ...prev, members: prev.members.filter((_, i) => i !== index) }));
+  }
+
+  function reorderMember(fromIndex, toIndex) {
+    if (!Number.isInteger(fromIndex) || fromIndex < 0 || toIndex < 0 || fromIndex >= pool.members.length || toIndex >= pool.members.length || fromIndex === toIndex) return;
+    setPool((prev) => {
+      const members = [...prev.members];
+      const [item] = members.splice(fromIndex, 1);
+      members.splice(toIndex, 0, item);
+      return { ...prev, members };
+    });
+  }
+
+  function moveMember(index, direction) {
+    reorderMember(index, index + direction);
+  }
+
+  function updatePolicy(patch) {
+    setStepError(null);
+    setPolicyForm({ ...policy, ...patch });
+  }
+
+  function next() {
+    setStepError(null);
+    if (step === 0 && !String(pool.name || "").trim()) {
+      setStepError("Give the pool a name before continuing.");
+      return;
+    }
+    if (step === 1 && pool.members.length === 0) {
+      setStepError("Add at least one account to the pool before continuing.");
+      return;
+    }
+    setStep((value) => Math.min(STEPS.length - 1, value + 1));
+  }
+
+  async function finish() {
+    setSaving(true);
+    setStatus("Saving your setup…");
+    try {
+      await apiJson(`/api/companies/${companyId}/ai-connection-pools`, {
+        method: "POST",
+        body: JSON.stringify({
+          pluginKey: PLUGIN_KEY,
+          ...(existingPool ? { id: existingPool.id, expectedRevision: existingPool.revision } : {}),
+          config: cleanConfig(pool),
+        }),
+      });
+      await savePolicy({ companyId, policy });
+      onSaved?.();
+      setDone(true);
+      setStatus(null);
+    } catch (err) {
+      setStatus(err?.message || "Save failed");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (done) {
+    return h("div", { style: { ...box, display: "grid", gap: 12, background: "var(--card, transparent)" } },
+      h("div", { style: { display: "grid", gap: 4 } },
+        h("strong", { style: { fontSize: 16, color: "var(--green-11, #15803d)" } }, "✓ Failover setup saved"),
+        h("span", { style: muted }, "Agents bound to this pool will now try the accounts below in order."),
+      ),
+      h("div", { style: { ...box, display: "grid", gap: 4, background: "var(--background, transparent)" } },
+        h("div", null, h("strong", null, pool.name), ` · ${pool.enabled ? "Enabled" : "Disabled"} · ${pool.mode === "usage_aware" ? "Usage-aware" : "Round robin"} · skip at ${pool.thresholdPercent}%`),
+        ...pool.members.map((member, index) => {
+          const connection = connections.find((c) => connectionKey(c) === `${member.binding.connectionId}|${member.binding.grantId || ""}`);
+          return h("div", { key: member.id, style: muted }, `${index + 1}. ${connection?.name || member.binding.provider} · model ${member.profile?.model || "—"}`);
+        }),
+        h("div", { style: { ...muted, marginTop: 4 } }, `Retry wait: ${Math.round(policy.fallbackWaitSeconds / 60)} min · ${policy.skipUnavailableSubscriptions !== false ? "Subscriptions with unreadable usage are skipped" : "Unknown subscription usage is allowed"}`)
+      ),
+      h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+        h("button", { type: "button", style: buttonStyle, onClick: onSwitchAdvanced }, "Open advanced settings"),
+        h("button", { type: "button", style: buttonStyle, onClick: () => { setDone(false); setStep(0); } }, "Run wizard again")
+      )
+    );
+  }
+
+  const current = STEPS[step];
+  return h("div", { style: { ...box, display: "grid", gap: 14, background: "var(--card, transparent)" } },
+    h("div", { style: { display: "grid", gap: 6 } },
+      h("div", { style: { display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline", flexWrap: "wrap" } },
+        h("strong", { style: { fontSize: 15 } }, `Setup wizard · ${current.title}`),
+        h("span", { style: muted }, `Step ${step + 1} of ${STEPS.length}`)
+      ),
+      h("div", { style: { display: "flex", gap: 4 } },
+        ...STEPS.map((item, index) => h("div", { key: item.title, style: { flex: 1, height: 4, borderRadius: 999, background: index <= step ? "var(--foreground, #333)" : "var(--border, #e4e4e7)" }, title: item.title }))
+      ),
+      h("span", { style: muted }, current.hint)
+    ),
+    stepError ? h("div", { role: "alert", style: { ...box, borderColor: "var(--destructive, #b91c1c)", color: "var(--destructive, #b91c1c)", fontSize: 12 } }, stepError) : null,
+    step === 0 ? h("div", { style: { display: "grid", gap: 12 } },
+      h("label", { style: { display: "grid", gap: 3, fontSize: 12 } },
+        "Pool name",
+        h("input", { type: "text", value: pool.name, onChange: (event) => updatePool({ name: event.target.value }), placeholder: "e.g. My AI failover pool", style: inputStyle })
+      ),
+      h("label", { style: { display: "inline-flex", gap: 8, alignItems: "center", fontSize: 13, cursor: "pointer" } },
+        h("input", { type: "checkbox", checked: pool.enabled === true, onChange: (event) => updatePool({ enabled: event.target.checked }) }),
+        "Enable this pool for agents"
+      ),
+      h("div", { style: { display: "grid", gap: 8 } },
+        h("strong", { style: { fontSize: 13 } }, "How should it choose an account?"),
+        h("label", { style: { ...box, display: "flex", gap: 8, alignItems: "flex-start", cursor: "pointer", background: "var(--background, transparent)" } },
+          h("input", { type: "radio", name: "router-mode", checked: pool.mode === "usage_aware", onChange: () => updatePool({ mode: "usage_aware" }), style: { marginTop: 3 } }),
+          h("span", null,
+            h("strong", { style: { fontSize: 13 } }, "Skip accounts near their limit — recommended"),
+            h("div", { style: muted }, "Try accounts from top to bottom and skip one when its remaining usage is low.")
+          )
+        ),
+        h("label", { style: { ...box, display: "flex", gap: 8, alignItems: "flex-start", cursor: "pointer", background: "var(--background, transparent)" } },
+          h("input", { type: "radio", name: "router-mode", checked: pool.mode === "round_robin", onChange: () => updatePool({ mode: "round_robin" }), style: { marginTop: 3 } }),
+          h("span", null,
+            h("strong", { style: { fontSize: 13 } }, "Rotate through accounts in order"),
+            h("div", { style: muted }, "Use each account in turn without checking usage.")
+          )
+        )
+      )
+    ) : null,
+    step === 1 ? h("div", { style: { display: "grid", gap: 10 } },
+      h("div", { style: { ...muted } }, "Top account is tried first. Drag the ☰ handle to change priority."),
+      pool.members.length === 0 ? h("div", { style: { ...box, ...muted } }, "No accounts added yet.") : null,
+      ...pool.members.map((member, index) => {
+        const selectedKey = `${member.binding.connectionId}|${member.binding.grantId || ""}`;
+        const connection = connections.find((c) => connectionKey(c) === selectedKey) || connections.find((c) => c.id === member.binding.connectionId);
+        const isDragging = dragIndex === index;
+        const isDropTarget = dragOverIndex === index && dragIndex !== null && dragIndex !== index;
+        return h("div", {
+          key: member.id,
+          onDragOver: (event) => { event.preventDefault(); if (dragOverIndex !== index) setDragOverIndex(index); },
+          onDrop: (event) => { event.preventDefault(); reorderMember(dragIndex, index); setDragIndex(null); setDragOverIndex(null); },
+          style: { ...box, display: "grid", gap: 8, background: "var(--background, transparent)", borderColor: isDropTarget ? "var(--foreground, #333)" : "var(--border, #e4e4e7)", opacity: isDragging ? 0.45 : 1 },
+        },
+          h("div", { style: { display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center", flexWrap: "wrap" } },
+            h("div", { style: { display: "flex", gap: 8, alignItems: "center", minWidth: 0 } },
+              h("span", {
+                draggable: true, title: "Drag to reorder", "aria-label": `Drag to reorder account ${index + 1}`,
+                onDragStart: (event) => { setDragIndex(index); setDragOverIndex(index); event.dataTransfer.effectAllowed = "move"; try { event.dataTransfer.setData("text/plain", String(index)); } catch {} },
+                onDragEnd: () => { setDragIndex(null); setDragOverIndex(null); },
+                style: { cursor: "grab", userSelect: "none", padding: "2px 6px", border: "1px solid var(--border, #e4e4e7)", borderRadius: 4, color: "var(--muted-foreground, #666)" },
+              }, "☰"),
+              h("span", { style: badge }, `Priority ${index + 1}`),
+              h("strong", null, connection?.name || member.binding.provider || "Account")
+            ),
+            h("div", { style: { display: "flex", gap: 4 } },
+              h("button", { type: "button", style: smallButton, disabled: index === 0, onClick: () => moveMember(index, -1) }, "↑"),
+              h("button", { type: "button", style: smallButton, disabled: index === pool.members.length - 1, onClick: () => moveMember(index, 1) }, "↓"),
+              h("button", { type: "button", style: smallButton, onClick: () => removeMember(index) }, "Remove")
+            )
+          ),
+          h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8 } },
+            h("label", { style: { display: "grid", gap: 3, fontSize: 12 } },
+              "Account",
+              h("select", {
+                value: connections.some((c) => connectionKey(c) === selectedKey) ? selectedKey : "",
+                onChange: (event) => {
+                  const nextConnection = connections.find((c) => connectionKey(c) === event.target.value);
+                  if (!nextConnection) return;
+                  updateMember(index, { binding: bindingForConnection(nextConnection), profile: defaultProfileForConnection(nextConnection) });
+                },
+                style: inputStyle,
+              },
+                h("option", { value: "" }, "Select account…"),
+                ...connections.map((item) => h("option", { key: connectionKey(item), value: connectionKey(item) }, `${item.name || item.id} · ${item.provider}/${item.method}`))
+              )
+            ),
+            h("label", { style: { display: "grid", gap: 3, fontSize: 12 } },
+              "Model",
+              h("input", { type: "text", value: member.profile?.model || "", onChange: (event) => updateMember(index, { profile: { ...member.profile, model: event.target.value } }), style: inputStyle })
+            )
+          )
+        );
+      }),
+      h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
+        connections.length === 0
+          ? h("span", { style: { ...muted, color: "var(--amber-11, #b45309)" } }, "No accounts available. Add one in Paperclip Settings → Connections first.")
+          : h("select", { value: pickKey, onChange: (event) => setPickKey(event.target.value), "aria-label": "Account to add", style: { ...inputStyle, maxWidth: 320 } },
+              ...connections.map((item) => h("option", { key: connectionKey(item), value: connectionKey(item) }, `${item.name || item.id} · ${item.provider}/${item.method}`))
+            ),
+        h("button", { type: "button", style: buttonStyle, disabled: !connections.length, onClick: addMember }, "+ Add account")
+      )
+    ) : null,
+    step === 2 ? h("div", { style: { display: "grid", gap: 12 } },
+      h("div", { style: { ...box, display: "grid", gap: 8, background: "var(--background, transparent)" } },
+        h("label", { style: { display: "grid", gap: 4, fontSize: 12 } },
+          h("span", { style: { display: "flex", justifyContent: "space-between", gap: 8 } },
+            h("strong", null, "Skip an account when usage reaches"),
+            h("span", { style: muted }, `${pool.thresholdPercent}%`)
+          ),
+          h("input", { type: "range", min: 1, max: 100, value: pool.thresholdPercent, onChange: (event) => updatePool({ thresholdPercent: Number(event.target.value) }), style: { accentColor: "var(--foreground, #333)" } }),
+          h("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } },
+            ...[["70% (cautious)", 70], ["85% (recommended)", 85], ["95% (maximize use)", 95]].map(([label, value]) =>
+              h("button", { key: value, type: "button", style: smallButton, onClick: () => updatePool({ thresholdPercent: value }) }, label)
+            )
+          ),
+          h("span", { style: muted }, "Lower values move to the next account sooner. Higher values use the current account longer.")
+        )
+      ),
+      h("label", { style: { ...box, display: "flex", gap: 8, alignItems: "flex-start", cursor: "pointer", background: "var(--background, transparent)" } },
+        h("input", { type: "checkbox", checked: policy.skipUnavailableSubscriptions !== false, onChange: (event) => updatePolicy({ skipUnavailableSubscriptions: event.target.checked }), style: { marginTop: 3 } }),
+        h("span", null,
+          h("strong", { style: { fontSize: 13 } }, "Skip subscription accounts when usage cannot be checked — recommended"),
+          h("div", { style: muted }, "Avoids trying a Claude or Codex subscription blindly when its quota cannot be read.")
+        )
+      ),
+      h("div", { style: { ...box, display: "grid", gap: 8, background: "var(--background, transparent)" } },
+        h("label", { style: { display: "grid", gap: 4, fontSize: 12 } },
+          h("span", { style: { display: "flex", justifyContent: "space-between", gap: 8 } },
+            h("strong", null, "When all accounts are blocked, retry after"),
+            h("span", { style: muted }, `${Math.max(1, Math.round(Number(policy.fallbackWaitSeconds || 900) / 60))} min`)
+          ),
+          h("input", { type: "range", min: 60, max: 3600, step: 60, value: Math.min(3600, Math.max(60, Number(policy.fallbackWaitSeconds) || 900)), onChange: (event) => updatePolicy({ fallbackWaitSeconds: Number(event.target.value) }), style: { accentColor: "var(--foreground, #333)" } }),
+          h("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } },
+            ...[["5 min", 300], ["15 min (recommended)", 900], ["30 min", 1800], ["60 min", 3600]].map(([label, value]) =>
+              h("button", { key: value, type: "button", style: smallButton, onClick: () => updatePolicy({ fallbackWaitSeconds: value }) }, label)
+            )
+          )
+        )
+      )
+    ) : null,
+    step === 3 ? h("div", { style: { display: "grid", gap: 10 } },
+      h("div", { style: { ...box, display: "grid", gap: 6, background: "var(--background, transparent)" } },
+        h("strong", null, pool.name),
+        h("div", { style: muted }, `${pool.enabled ? "Enabled" : "Disabled"} · ${pool.mode === "usage_aware" ? "Usage-aware" : "Round robin"} · skip at ${pool.thresholdPercent}% · retry wait ${Math.max(1, Math.round(policy.fallbackWaitSeconds / 60))} min`),
+        ...pool.members.map((member, index) => {
+          const connection = connections.find((c) => connectionKey(c) === `${member.binding.connectionId}|${member.binding.grantId || ""}`);
+          return h("div", { key: member.id, style: { fontSize: 13 } }, `${index + 1}. ${connection?.name || member.binding.provider} — model ${member.profile?.model || "—"}`);
+        })
+      ),
+      h("div", { style: { ...muted } }, `${policy.skipUnavailableSubscriptions !== false ? "Subscription accounts with unreadable usage will be skipped." : "Subscription accounts with unreadable usage will still be tried."}`),
+      status ? h("div", { role: "status", style: { ...muted, color: /fail|error/i.test(status) ? "var(--destructive, #b91c1c)" : "var(--muted-foreground, #666)" } }, status) : null
+    ) : null,
+    h("div", { style: { display: "flex", gap: 8, justifyContent: "space-between", flexWrap: "wrap", marginTop: 4 } },
+      h("div", { style: { display: "flex", gap: 8 } },
+        step > 0 ? h("button", { type: "button", style: buttonStyle, disabled: saving, onClick: () => { setStepError(null); setStep((value) => value - 1); } }, "Back") : null,
+        step < STEPS.length - 1
+          ? h("button", { type: "button", style: buttonStyle, onClick: next }, "Next")
+          : h("button", { type: "button", style: buttonStyle, disabled: saving, onClick: finish }, saving ? "Saving…" : "Save setup")
+      ),
+      h("button", { type: "button", style: smallButton, onClick: onSwitchAdvanced }, "Skip wizard — advanced settings")
+    )
+  );
+}
+
 export function RouterSettingsPage({ context }) {
   const companyId = context?.companyId ?? null;
   const [pools, setPools] = useState([]);
@@ -490,6 +795,15 @@ export function RouterSettingsPage({ context }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [newStatus, setNewStatus] = useState(null);
+  const [view, setView] = useState(() => {
+    try { return localStorage.getItem("paperclip.router.view") || "guided"; }
+    catch { return "guided"; }
+  });
+
+  function switchView(next) {
+    setView(next);
+    try { localStorage.setItem("paperclip.router.view", next); } catch {}
+  }
 
   async function load() {
     if (!companyId) return;
@@ -580,32 +894,45 @@ export function RouterSettingsPage({ context }) {
     }
   }
 
+  const tabs = h("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } },
+    h("button", { type: "button", style: { ...buttonStyle, fontWeight: view === "guided" ? 700 : 400, borderColor: view === "guided" ? "var(--foreground, #333)" : "var(--border, #888)" }, onClick: () => switchView("guided") }, "Guided setup"),
+    h("button", { type: "button", style: { ...buttonStyle, fontWeight: view === "advanced" ? 700 : 400, borderColor: view === "advanced" ? "var(--foreground, #333)" : "var(--border, #888)" }, onClick: () => switchView("advanced") }, "Advanced settings")
+  );
+
   return h("div", { style: { display: "grid", gap: 16, colorScheme: "inherit", color: "var(--foreground, inherit)" } },
-    h("div", { style: { display: "grid", gap: 4 } },
-      h("h2", { style: { margin: 0, fontSize: 16 } }, "Ordered Failover Router"),
-      h("span", { style: muted }, "Configure the connection pool routing order, usage threshold, enabled state, and member profiles for this plugin."),
-      h("span", { style: muted }, "Pool priority is the member order below. For subscription members whose usage cannot be read, the router skips them instead of selecting blindly.")
+    h("div", { style: { display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start", flexWrap: "wrap" } },
+      h("div", { style: { display: "grid", gap: 4 } },
+        h("h2", { style: { margin: 0, fontSize: 16 } }, "Ordered Failover Router"),
+        h("span", { style: muted }, view === "guided" ? "A short guided setup for choosing fallback accounts and retry rules." : "Configure the connection pool routing order, usage threshold, enabled state, and member profiles for this plugin.")
+      ),
+      tabs
     ),
-    h(RouterPolicyPanel, { companyId }),
-    h("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
-      h("button", { type: "button", style: buttonStyle, onClick: load, disabled: loading }, "Reload"),
-      h("button", { type: "button", style: buttonStyle, onClick: createPool, disabled: loading || !connections.length }, "Create new pool"),
-      h("span", { style: muted }, `${connections.length} available AI connection${connections.length === 1 ? "" : "s"}`),
-      newStatus ? h("span", { style: muted }, newStatus) : null
-    ),
-    loading ? h("span", { style: muted }, "Loading router pools…") : null,
+    loading ? h("div", { style: { ...box, ...muted } }, "Loading router pools…") : null,
     error ? h("div", { role: "alert", style: { ...box, borderColor: "var(--destructive, #b91c1c)", color: "var(--destructive, #b91c1c)" } }, `Router settings unavailable: ${error}`) : null,
-    !loading && !error && pools.length === 0 ? h("div", { style: { ...box, ...muted } }, "No ordered-failover pools exist for this company yet.") : null,
-    ...pools.map((pool) =>
-      h(PoolEditor, {
-        key: pool.id,
-        pool,
-        draft: drafts[pool.id],
-        connections,
-        companyId,
-        onSaved: handleSaved,
-        onRemove: removePool,
-      })
-    )
+    !loading && !error && view === "guided" ? h(RouterSetupWizard, { companyId, pools, connections, onSaved: load, onSwitchAdvanced: () => switchView("advanced") }) : null,
+    !loading && !error && view === "advanced" ? h(React.Fragment, null,
+      h("div", { style: { display: "grid", gap: 4 } },
+        h("span", { style: muted }, "Pool priority is the member order below. For subscription members whose usage cannot be read, the router skips them instead of selecting blindly.")
+      ),
+      h(RouterPolicyPanel, { companyId }),
+      h("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
+        h("button", { type: "button", style: buttonStyle, onClick: load, disabled: loading }, "Reload"),
+        h("button", { type: "button", style: buttonStyle, onClick: createPool, disabled: loading || !connections.length }, "Create new pool"),
+        h("span", { style: muted }, `${connections.length} available AI connection${connections.length === 1 ? "" : "s"}`),
+        newStatus ? h("span", { style: muted }, newStatus) : null
+      ),
+      pools.length === 0 ? h("div", { style: { ...box, ...muted } }, "No ordered-failover pools exist for this company yet.") : null,
+      ...pools.map((pool) =>
+        h(PoolEditor, {
+          key: pool.id,
+          pool,
+          draft: drafts[pool.id],
+          connections,
+          companyId,
+          onSaved: handleSaved,
+          onRemove: removePool,
+        })
+      )
+    ) : null
   );
 }
