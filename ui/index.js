@@ -482,6 +482,36 @@ function RouterPolicyPanel({ companyId }) {
   );
 }
 
+function modelRequestForConnection(connection, profile) {
+  if (connection?.routing?.models?.length) {
+    return { staticModels: connection.routing.models.map((model) => ({ id: model.id, label: model.label || model.id })) };
+  }
+  if (connection?.provider === "openrouter") {
+    return { adapterType: "opencode_local", params: { provider: "openrouter" } };
+  }
+  if (profile?.provider === "codex") {
+    return { adapterType: "paperclip_runner", params: { provider: "codex" } };
+  }
+  if (profile?.provider === "acpx") {
+    return { adapterType: "paperclip_runner", params: { provider: "acpx", acpxAgent: profile.acpxAgent || "claude" } };
+  }
+  if (profile?.provider === "opencode") {
+    return { adapterType: "paperclip_runner", params: { provider: "opencode" } };
+  }
+  return null;
+}
+
+async function fetchModelsForConnection(companyId, connection, profile) {
+  const request = modelRequestForConnection(connection, profile);
+  if (!request) return [];
+  if (request.staticModels) return request.staticModels;
+  const query = new URLSearchParams(request.params).toString();
+  const res = await fetch(`/api/companies/${companyId}/adapters/${request.adapterType}/models?${query}`, { credentials: "same-origin" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const body = await res.json();
+  return Array.isArray(body) ? body.map((model) => ({ id: model.id, label: model.label || model.id })) : [];
+}
+
 function RouterSetupWizard({ companyId, pools, connections, onSaved, onSwitchAdvanced }) {
   const existingPool = pools[0] || null;
   const { data: policyData } = usePluginData("routerPolicy", { companyId: companyId || null });
@@ -501,11 +531,43 @@ function RouterSetupWizard({ companyId, pools, connections, onSaved, onSwitchAdv
   const [stepError, setStepError] = useState(null);
   const [dragIndex, setDragIndex] = useState(null);
   const [dragOverIndex, setDragOverIndex] = useState(null);
-  const [pickKey, setPickKey] = useState(connections[0] ? connectionKey(connections[0]) : "");
+  const [modelsByConnection, setModelsByConnection] = useState({});
+  const [customModelIds, setCustomModelIds] = useState(() => new Set());
 
   useEffect(() => {
     if (policyData?.policy && !policyForm) setPolicyForm({ ...policyData.policy });
   }, [policyData?.policy]);
+
+  const connectionSignature = connections.map(connectionKey).join(",");
+  useEffect(() => {
+    let cancelled = false;
+    if (!companyId || connections.length === 0) return;
+    setModelsByConnection((prev) => {
+      const next = { ...prev };
+      for (const connection of connections) {
+        const key = connectionKey(connection);
+        if (!next[key]) next[key] = { loading: true, models: [], error: null };
+      }
+      return next;
+    });
+    Promise.all(connections.map(async (connection) => {
+      const key = connectionKey(connection);
+      try {
+        const models = await fetchModelsForConnection(companyId, connection, defaultProfileForConnection(connection));
+        return [key, { loading: false, models, error: null }];
+      } catch (err) {
+        return [key, { loading: false, models: [], error: err?.message || String(err) }];
+      }
+    })).then((entries) => {
+      if (cancelled) return;
+      setModelsByConnection((prev) => {
+        const next = { ...prev };
+        for (const [key, value] of entries) next[key] = value;
+        return next;
+      });
+    });
+    return () => { cancelled = true; };
+  }, [companyId, connectionSignature]);
 
   const policy = policyForm || policyData?.policy || { fallbackWaitSeconds: 900, skipUnavailableSubscriptions: true };
   const STEPS = [
@@ -520,19 +582,19 @@ function RouterSetupWizard({ companyId, pools, connections, onSaved, onSwitchAdv
     setPool((prev) => ({ ...prev, ...patch }));
   }
 
-  function addMember() {
-    const connection = connections.find((item) => connectionKey(item) === pickKey) || connections[0];
-    if (!connection) {
-      setStepError("No account is available. Add one in Paperclip Settings → Connections first.");
-      return;
-    }
+  function addConnectionToPool(connection) {
+    if (!connection) return;
     setStepError(null);
-    const member = {
-      id: crypto.randomUUID(),
-      binding: bindingForConnection(connection),
-      profile: defaultProfileForConnection(connection),
-    };
-    setPool((prev) => ({ ...prev, members: [...prev.members, member] }));
+    setPool((prev) => {
+      const exists = prev.members.some((member) => member.binding.connectionId === connection.id && (member.binding.grantId || "") === (connection.grantId || ""));
+      if (exists) return prev;
+      const member = {
+        id: crypto.randomUUID(),
+        binding: bindingForConnection(connection),
+        profile: defaultProfileForConnection(connection),
+      };
+      return { ...prev, members: [...prev.members, member] };
+    });
   }
 
   function updateMember(index, patch) {
@@ -662,67 +724,108 @@ function RouterSetupWizard({ companyId, pools, connections, onSaved, onSwitchAdv
         )
       )
     ) : null,
-    step === 1 ? h("div", { style: { display: "grid", gap: 10 } },
-      h("div", { style: { ...muted } }, "Top account is tried first. Drag the ☰ handle to change priority."),
-      pool.members.length === 0 ? h("div", { style: { ...box, ...muted } }, "No accounts added yet.") : null,
-      ...pool.members.map((member, index) => {
-        const selectedKey = `${member.binding.connectionId}|${member.binding.grantId || ""}`;
-        const connection = connections.find((c) => connectionKey(c) === selectedKey) || connections.find((c) => c.id === member.binding.connectionId);
-        const isDragging = dragIndex === index;
-        const isDropTarget = dragOverIndex === index && dragIndex !== null && dragIndex !== index;
-        return h("div", {
-          key: member.id,
-          onDragOver: (event) => { event.preventDefault(); if (dragOverIndex !== index) setDragOverIndex(index); },
-          onDrop: (event) => { event.preventDefault(); reorderMember(dragIndex, index); setDragIndex(null); setDragOverIndex(null); },
-          style: { ...box, display: "grid", gap: 8, background: "var(--background, transparent)", borderColor: isDropTarget ? "var(--foreground, #333)" : "var(--border, #e4e4e7)", opacity: isDragging ? 0.45 : 1 },
-        },
-          h("div", { style: { display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center", flexWrap: "wrap" } },
-            h("div", { style: { display: "flex", gap: 8, alignItems: "center", minWidth: 0 } },
-              h("span", {
-                draggable: true, title: "Drag to reorder", "aria-label": `Drag to reorder account ${index + 1}`,
-                onDragStart: (event) => { setDragIndex(index); setDragOverIndex(index); event.dataTransfer.effectAllowed = "move"; try { event.dataTransfer.setData("text/plain", String(index)); } catch {} },
-                onDragEnd: () => { setDragIndex(null); setDragOverIndex(null); },
-                style: { cursor: "grab", userSelect: "none", padding: "2px 6px", border: "1px solid var(--border, #e4e4e7)", borderRadius: 4, color: "var(--muted-foreground, #666)" },
-              }, "☰"),
-              h("span", { style: badge }, `Priority ${index + 1}`),
-              h("strong", null, connection?.name || member.binding.provider || "Account")
-            ),
-            h("div", { style: { display: "flex", gap: 4 } },
-              h("button", { type: "button", style: smallButton, disabled: index === 0, onClick: () => moveMember(index, -1) }, "↑"),
-              h("button", { type: "button", style: smallButton, disabled: index === pool.members.length - 1, onClick: () => moveMember(index, 1) }, "↓"),
-              h("button", { type: "button", style: smallButton, onClick: () => removeMember(index) }, "Remove")
+    step === 1 ? h("div", { style: { display: "grid", gap: 12 } },
+      h("div", { style: { display: "grid", gap: 8 } },
+        h("strong", { style: { fontSize: 13 } }, "1. Pick the accounts to use"),
+        connections.length === 0
+          ? h("div", { style: { ...box, ...muted, color: "var(--amber-11, #b45309)" } }, "No accounts available yet. Add an account in Paperclip Settings → Connections first, then reload this page.")
+          : h("div", { style: { display: "grid", gap: 6 } },
+              ...connections.map((connection) => {
+                const key = connectionKey(connection);
+                const addedIndex = pool.members.findIndex((member) => member.binding.connectionId === connection.id && (member.binding.grantId || "") === (connection.grantId || ""));
+                const added = addedIndex >= 0;
+                return h("div", { key, style: { ...box, display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center", flexWrap: "wrap", background: "var(--background, transparent)" } },
+                  h("div", null,
+                    h("strong", null, connection.name || connection.id),
+                    h("div", { style: muted }, `${connection.provider} · ${connection.method} · ${connection.ownership === "shared" ? "company shared" : "personal"}`)
+                  ),
+                  added
+                    ? h("span", { style: { ...badge, color: "var(--green-11, #15803d)", borderColor: "var(--green-11, #15803d)" } }, `✓ Added · priority ${addedIndex + 1}`)
+                    : h("button", { type: "button", style: buttonStyle, onClick: () => addConnectionToPool(connection) }, "+ Add to pool")
+                );
+              })
             )
-          ),
-          h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 8 } },
-            h("label", { style: { display: "grid", gap: 3, fontSize: 12 } },
-              "Account",
-              h("select", {
-                value: connections.some((c) => connectionKey(c) === selectedKey) ? selectedKey : "",
-                onChange: (event) => {
-                  const nextConnection = connections.find((c) => connectionKey(c) === event.target.value);
-                  if (!nextConnection) return;
-                  updateMember(index, { binding: bindingForConnection(nextConnection), profile: defaultProfileForConnection(nextConnection) });
-                },
-                style: inputStyle,
-              },
-                h("option", { value: "" }, "Select account…"),
-                ...connections.map((item) => h("option", { key: connectionKey(item), value: connectionKey(item) }, `${item.name || item.id} · ${item.provider}/${item.method}`))
+      ),
+      h("div", { style: { display: "grid", gap: 8 } },
+        h("div", { style: { display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline", flexWrap: "wrap" } },
+          h("strong", { style: { fontSize: 13 } }, "2. Set priority order & model"),
+          h("span", { style: muted }, "First account is tried first. Drag ☰ or use ↑ / ↓.")
+        ),
+        pool.members.length === 0 ? h("div", { style: { ...box, ...muted } }, "No accounts added yet. Add at least one account above.") : null,
+        ...pool.members.map((member, index) => {
+          const selectedKey = `${member.binding.connectionId}|${member.binding.grantId || ""}`;
+          const connection = connections.find((c) => connectionKey(c) === selectedKey) || connections.find((c) => c.id === member.binding.connectionId);
+          const isDragging = dragIndex === index;
+          const isDropTarget = dragOverIndex === index && dragIndex !== null && dragIndex !== index;
+          const modelInfo = modelsByConnection[selectedKey] || { loading: true, models: [], error: null };
+          const models = modelInfo.models || [];
+          const currentModel = member.profile?.model || "";
+          const isCustomModel = customModelIds.has(member.id);
+          const inList = models.some((model) => model.id === currentModel);
+          return h("div", {
+            key: member.id,
+            onDragOver: (event) => { event.preventDefault(); if (dragOverIndex !== index) setDragOverIndex(index); },
+            onDragLeave: (event) => { if (!event.currentTarget.contains(event.relatedTarget)) setDragOverIndex((current) => (current === index ? null : current)); },
+            onDrop: (event) => { event.preventDefault(); reorderMember(dragIndex, index); setDragIndex(null); setDragOverIndex(null); },
+            style: { ...box, display: "grid", gap: 8, background: "var(--background, transparent)", borderColor: isDropTarget ? "var(--foreground, #333)" : "var(--border, #e4e4e7)", opacity: isDragging ? 0.45 : 1 },
+          },
+            h("div", { style: { display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center", flexWrap: "wrap" } },
+              h("div", { style: { display: "flex", gap: 8, alignItems: "center", minWidth: 0 } },
+                h("span", {
+                  draggable: true, title: "Drag to reorder", "aria-label": `Drag to reorder account ${index + 1}`,
+                  onDragStart: (event) => { setDragIndex(index); setDragOverIndex(index); event.dataTransfer.effectAllowed = "move"; try { event.dataTransfer.setData("text/plain", String(index)); } catch {} },
+                  onDragEnd: () => { setDragIndex(null); setDragOverIndex(null); },
+                  style: { cursor: "grab", userSelect: "none", padding: "2px 6px", border: "1px solid var(--border, #e4e4e7)", borderRadius: 4, color: "var(--muted-foreground, #666)" },
+                }, "☰"),
+                h("span", { style: badge }, `Priority ${index + 1}`),
+                h("strong", null, connection?.name || member.binding.provider || "Account")
+              ),
+              h("div", { style: { display: "flex", gap: 4 } },
+                h("button", { type: "button", style: smallButton, disabled: index === 0, onClick: () => moveMember(index, -1), title: "Move up" }, "↑"),
+                h("button", { type: "button", style: smallButton, disabled: index === pool.members.length - 1, onClick: () => moveMember(index, 1), title: "Move down" }, "↓"),
+                h("button", { type: "button", style: smallButton, onClick: () => removeMember(index) }, "Remove")
               )
             ),
             h("label", { style: { display: "grid", gap: 3, fontSize: 12 } },
-              "Model",
-              h("input", { type: "text", value: member.profile?.model || "", onChange: (event) => updateMember(index, { profile: { ...member.profile, model: event.target.value } }), style: inputStyle })
+              "Model for this account",
+              modelInfo.loading && models.length === 0
+                ? h("div", { style: muted }, "Loading available models…")
+                : (models.length === 0 || isCustomModel)
+                  ? h("div", { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" } },
+                      h("input", {
+                        type: "text",
+                        value: currentModel,
+                        placeholder: "Enter model ID",
+                        "aria-label": `${connection?.name || "account"} model`,
+                        onChange: (event) => updateMember(index, { profile: { ...member.profile, model: event.target.value } }),
+                        style: { ...inputStyle, maxWidth: 320 },
+                      }),
+                      models.length > 0 ? h("button", { type: "button", style: smallButton, onClick: () => setCustomModelIds((prev) => { const next = new Set(prev); next.delete(member.id); return next; }) }, "Choose from list") : null
+                    )
+                  : h("select", {
+                      value: inList ? currentModel : (currentModel ? currentModel : ""),
+                      "aria-label": `${connection?.name || "account"} model`,
+                      onChange: (event) => {
+                        const value = event.target.value;
+                        if (value === "__custom__") {
+                          updateMember(index, { profile: { ...member.profile, model: "" } });
+                          setCustomModelIds((prev) => new Set(prev).add(member.id));
+                        } else {
+                          updateMember(index, { profile: { ...member.profile, model: value } });
+                        }
+                      },
+                      style: inputStyle,
+                    },
+                      ...(currentModel ? [] : [h("option", { key: "__choose", value: "" }, "Choose a model…")]),
+                      ...(currentModel && !inList ? [h("option", { key: "__current", value: currentModel }, `${currentModel} (current)`) ] : []),
+                      ...models.map((model) => h("option", { key: model.id, value: model.id }, model.label || model.id)),
+                      h("option", { key: "__custom__", value: "__custom__" }, "Other / custom model…")
+                    ),
+              modelInfo.error ? h("span", { style: muted }, `Could not load models (${modelInfo.error}); you can type the model ID instead.`) : null,
+              models.length > 0 && !isCustomModel ? h("span", { style: muted }, `${models.length} model${models.length === 1 ? "" : "s"} available for this account.`) : null
             )
-          )
-        );
-      }),
-      h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" } },
-        connections.length === 0
-          ? h("span", { style: { ...muted, color: "var(--amber-11, #b45309)" } }, "No accounts available. Add one in Paperclip Settings → Connections first.")
-          : h("select", { value: pickKey, onChange: (event) => setPickKey(event.target.value), "aria-label": "Account to add", style: { ...inputStyle, maxWidth: 320 } },
-              ...connections.map((item) => h("option", { key: connectionKey(item), value: connectionKey(item) }, `${item.name || item.id} · ${item.provider}/${item.method}`))
-            ),
-        h("button", { type: "button", style: buttonStyle, disabled: !connections.length, onClick: addMember }, "+ Add account")
+          );
+        })
       )
     ) : null,
     step === 2 ? h("div", { style: { display: "grid", gap: 12 } },
