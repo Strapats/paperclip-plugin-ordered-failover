@@ -890,6 +890,105 @@ function RouterSetupWizard({ companyId, pools, connections, onSaved, onSwitchAdv
   );
 }
 
+async function copyToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.left = "-9999px";
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      area.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function RouterLlmCard({ companyId, pools, connections }) {
+  const { data: policyData } = usePluginData("routerPolicy", { companyId: companyId || null });
+  const [copied, setCopied] = useState(false);
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:3101";
+  const policy = policyData?.policy || { fallbackWaitSeconds: 900, skipUnavailableSubscriptions: true };
+  const compactPools = (pools || []).map((pool) => ({
+    id: pool.id,
+    revision: pool.revision,
+    name: pool.name,
+    enabled: pool.enabled,
+    mode: pool.mode,
+    thresholdPercent: pool.thresholdPercent,
+    members: (pool.members || []).map((member) => ({ id: member.id, binding: member.binding, profile: member.profile })),
+  }));
+  const compactConnections = (connections || []).map((connection) => ({
+    connectionId: connection.id,
+    grantId: connection.grantId,
+    name: connection.name,
+    provider: connection.provider,
+    method: connection.method,
+    ownership: connection.ownership,
+  }));
+  const prompt = [
+    "You are configuring the Paperclip Ordered Failover Router plugin for company " + companyId + ".",
+    "Base URL: " + origin,
+    "",
+    "GOAL",
+    "Maintain the AI connection pool (ordered failover accounts) and router policy. Understand the current state before writing.",
+    "",
+    "READ CURRENT STATE",
+    "- Router policy: POST " + origin + "/api/plugins/ordered-failover-router/data/routerPolicy",
+    '  Body: {"companyId":"' + companyId + '"}',
+    "- Pools: GET " + origin + "/api/companies/" + companyId + "/ai-connection-pools",
+    "- Available AI connections: GET " + origin + "/api/companies/" + companyId + "/ai-connections",
+    "- Plugin guide: POST " + origin + "/api/plugins/ordered-failover-router/data/llmGuide",
+    "",
+    "WRITE",
+    "- Save policy: POST " + origin + "/api/plugins/ordered-failover-router/actions/saveRouterPolicy",
+    '  Body: {"companyId":"' + companyId + '","params":{"companyId":"' + companyId + '","policy":{"fallbackWaitSeconds":900,"skipUnavailableSubscriptions":true}}}',
+    "- Save/create pool: POST " + origin + "/api/companies/" + companyId + "/ai-connection-pools",
+    '  Body: {"pluginKey":"ordered-failover-router","id":"<existing-pool-id-if-updating>","expectedRevision":<pool-revision-if-updating>,"config":{"name":"...","enabled":true,"mode":"usage_aware","thresholdPercent":85,"members":[{"id":"<uuid>","binding":{"provider":"openai","method":"subscription","mode":"delegated","connectionId":"<from /ai-connections>","grantId":"<from /ai-connections>"},"profile":{"provider":"codex","model":"gpt-6-astra"}}]}}',
+    "",
+    "RULES",
+    "- config.members array order is priority order: first account is tried first.",
+    "- Pool member binding must use an existing connectionId + grantId pair from /ai-connections. Choose mode shared for company-shared connections, delegated for personal connections.",
+    "- Member profile provider must match the connection: openai -> codex; anthropic -> acpx with acpxAgent claude; xai -> acpx with acpxAgent grok; openrouter -> opencode with openrouter/... model.",
+    "- thresholdPercent is 1..100. mode is usage_aware or round_robin.",
+    "- When updating a pool, send its current id and expectedRevision. If you get a revision conflict, re-read and retry.",
+    "- fallbackWaitSeconds is 5..86400. skipUnavailableSubscriptions is boolean (true recommended).",
+    "- Preserve fields and members you were not asked to change. Do not invent IDs or models.",
+    "",
+    "CURRENT POLICY",
+    JSON.stringify(policy, null, 2),
+    "",
+    "CURRENT POOLS",
+    JSON.stringify(compactPools, null, 2),
+    "",
+    "AVAILABLE CONNECTIONS",
+    JSON.stringify(compactConnections, null, 2),
+  ].join("\n");
+
+  async function onCopy() {
+    const ok = await copyToClipboard(prompt);
+    setCopied(ok);
+    if (ok) setTimeout(() => setCopied(false), 2500);
+  }
+
+  return h("details", { style: box },
+    h("summary", { style: { cursor: "pointer", fontWeight: 600, fontSize: 13 } }, "Configure with an LLM — copy ready-made instructions"),
+    h("div", { style: { ...muted, marginTop: 6 } }, "Give this prompt to an LLM agent. It includes the API endpoints, rules, and your current configuration."),
+    h("div", { style: { display: "flex", gap: 8, alignItems: "center", marginTop: 8 } },
+      h("button", { type: "button", style: buttonStyle, onClick: onCopy }, copied ? "Copied ✓" : "Copy LLM instructions"),
+      h("span", { style: muted }, "Works with the same browser session or an API token.") 
+    ),
+    h("pre", { style: { ...mono, whiteSpace: "pre-wrap", marginTop: 10, padding: 10, border: "1px solid var(--border, #e4e4e7)", borderRadius: 6, maxHeight: 260, overflow: "auto", background: "var(--background, transparent)" } }, prompt)
+  );
+}
+
 export function RouterSettingsPage({ context }) {
   const companyId = context?.companyId ?? null;
   const [pools, setPools] = useState([]);
@@ -1010,6 +1109,7 @@ export function RouterSettingsPage({ context }) {
       ),
       tabs
     ),
+    h(RouterLlmCard, { companyId, pools, connections }),
     loading ? h("div", { style: { ...box, ...muted } }, "Loading router pools…") : null,
     error ? h("div", { role: "alert", style: { ...box, borderColor: "var(--destructive, #b91c1c)", color: "var(--destructive, #b91c1c)" } }, `Router settings unavailable: ${error}`) : null,
     !loading && !error && view === "guided" ? h(RouterSetupWizard, { companyId, pools, connections, onSaved: load, onSwitchAdvanced: () => switchView("advanced") }) : null,
