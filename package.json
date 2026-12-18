@@ -1,0 +1,31 @@
+{
+  "name": "paperclip-plugin-ordered-failover",
+  "version": "0.1.0",
+  "description": "Paperclip AI connection pool router: ordered failover by remaining usage allowance.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  },
+  "paperclipPlugin": {
+    "manifest": "./lib/manifest.js",
+    "worker": "./lib/worker.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Strapats/paperclip-plugin-ordered-failover.git"
+  },
+  "homepage": "https://github.com/Strapats/paperclip-plugin-ordered-failover#readme",
+  "bugs": {
+    "url": "https://github.com/Strapats/paperclip-plugin-ordered-failover/issues"
+  },
+  "license": "MIT",
+  "keywords": [
+    "paperclip",
+    "plugin",
+    "ai-connections",
+    "failover",
+    "router"
+  ],
+  "author": "Niclas Lindgren"
+}
